@@ -443,19 +443,70 @@ sprite (необязательно, есть у add_prop, add_npc, spawn_enemies
   }
 
   // src/llm.ts
-  async function askJson(cfg2, system, user) {
+  function endpoint(input) {
+    let url = input.replace(/\s+/g, "");
+    if (!/^https?:\/\//i.test(url)) url = "https://" + url.replace(/^(https?:\/*|:?\/+)/i, "");
+    url = url.replace(/\/+$/, "").replace(/\/chat\/completions$/i, "");
+    if (/^https?:\/\/[^/]+$/i.test(url)) url += "/v1";
+    url = url.replace(/^(https?:\/\/)(www\.)?tokenrouter\.com/i, "$1api.tokenrouter.com");
+    return url + "/chat/completions";
+  }
+  async function askJson(cfg2, system, user, progress) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 12e4);
+    let timer = 0;
+    const alive = () => {
+      clearTimeout(timer);
+      timer = window.setTimeout(() => ctrl.abort(), 12e4);
+    };
+    alive();
+    const url = endpoint(cfg2.baseUrl);
+    const quick = /tokenrouter/i.test(cfg2.baseUrl) && /deepseek-v4/i.test(cfg2.model);
     try {
-      const res = await fetch(cfg2.baseUrl.replace(/\/+$/, "") + "/chat/completions", {
+      const res = await fetch(url, {
         method: "POST",
         signal: ctrl.signal,
         headers: { "Content-Type": "application/json", ...cfg2.apiKey ? { Authorization: `Bearer ${cfg2.apiKey}` } : {} },
-        body: JSON.stringify({ model: cfg2.model, temperature: 1, messages: [{ role: "system", content: system }, { role: "user", content: user }] })
+        body: JSON.stringify({
+          model: cfg2.model,
+          temperature: 1,
+          stream: true,
+          ...quick ? { thinking: { type: "disabled" } } : {},
+          messages: [{ role: "system", content: system }, { role: "user", content: user }]
+        })
       });
-      if (!res.ok) throw new Error(`API ${res.status}: ${(await res.text()).slice(0, 200)}`);
-      const data = await res.json();
-      return extractJson(String(data.choices?.[0]?.message?.content ?? ""));
+      if (!res.ok) {
+        const body = await res.text();
+        const why = /^\s*</.test(body) ? "по этому адресу обычный сайт, а не API. Проверьте поле «Адрес API»." : body.slice(0, 200);
+        throw new Error(`API ${res.status} (${url}): ${why}`);
+      }
+      if (!res.body || !res.headers.get("content-type")?.includes("event-stream")) {
+        const data = await res.json();
+        return extractJson(String(data.choices?.[0]?.message?.content ?? ""));
+      }
+      const reader = res.body.getReader(), decoder = new TextDecoder();
+      let buffer = "", text = "", seen = 0;
+      for (; ; ) {
+        const { done, value } = await reader.read();
+        alive();
+        buffer += done ? decoder.decode() + "\n" : decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop();
+        for (const line of lines) {
+          const body = line.startsWith("data:") ? line.slice(5).trim() : "";
+          if (!body || body === "[DONE]") continue;
+          const chunk = JSON.parse(body);
+          if (chunk.error) throw new Error(`API: ${String(chunk.error.message ?? chunk.error).slice(0, 200)}`);
+          const delta = chunk.choices?.[0]?.delta ?? {};
+          text += delta.content ?? "";
+          seen += (delta.content ?? "").length + (delta.reasoning_content ?? "").length;
+        }
+        progress?.(seen);
+        if (done) return extractJson(text);
+      }
+    } catch (err) {
+      if (ctrl.signal.aborted) throw new Error("Модель слишком долго молчит.");
+      if (err instanceof TypeError) throw new Error(`Нет связи с API (${err.message}). Нажмите в меню «Проверить связь».`);
+      throw err;
     } finally {
       clearTimeout(timer);
     }
@@ -1125,7 +1176,11 @@ ${ACTIONS_HELP}`;
       let world;
       for (let attempt = 1; ; attempt++) {
         try {
-          world = validateWorld(cfg ? await askJson(cfg, WORLD_PROMPT, `Случайный сеттинг, удиви. Зерно: ${Math.random()}`) : demoWorld());
+          const count = (n) => {
+            const p = modal.querySelector("p");
+            if (p && n) p.textContent = `Нейросеть пишет мир: ${n} знаков…`;
+          };
+          world = validateWorld(cfg ? await askJson(cfg, WORLD_PROMPT, `Случайный сеттинг, удиви. Зерно: ${Math.random()}`, count) : demoWorld());
           break;
         } catch (err) {
           if (attempt >= 2) throw err;
@@ -1170,6 +1225,20 @@ ${ACTIONS_HELP}`;
       if (!cfg.baseUrl || !cfg.model) return model.input.focus();
       store.set("airpg.cfg", cfg);
       void newGame();
+    }), button("Проверить связь", async () => {
+      const test = { baseUrl: url.input.value.trim(), apiKey: key.input.value.trim(), model: model.input.value.trim() };
+      store.set("airpg.cfg", test);
+      show("Проверка…", "Отправляю короткий запрос.");
+      modal.dataset.lock = "1";
+      const back = button("В меню", menu);
+      const began = Date.now();
+      try {
+        await askJson(test, 'Ответь только JSON: {"ok":true}', "проверка");
+        show("Связь есть", `Модель ответила за ${Math.round((Date.now() - began) / 1e3)} с. Можно начинать историю.`, back);
+      } catch (err) {
+        show("Связи нет", err.message.replace(" Нажмите в меню «Проверить связь».", " Если интернет и адрес в порядке, API не пускает запросы из браузера: нужен посредник."), back);
+      }
+      modal.dataset.lock = "1";
     }), button("Демо без нейросети", () => {
       cfg = null;
       void newGame();
